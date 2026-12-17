@@ -254,6 +254,10 @@ body.run{overflow:hidden}
 .qtext sup,.hintbox sup,.choice sup{font-size:.72em;line-height:0;vertical-align:.55em;font-weight:600}
 .qtext sub,.hintbox sub,.choice sub{font-size:.72em;line-height:0;vertical-align:-.25em}
 .ctop .chome{padding:6px 12px;font-size:15px}
+.dsync{margin:-6px 0 14px;display:inline-block;padding:5px 12px;border-radius:999px;background:rgba(255,248,231,.85);color:var(--ink2);font-size:14px;cursor:pointer;border:2px solid transparent}
+.dsync:empty{display:none}
+.dsync.ok{color:#1d6b3a;border-color:#2e9b57}
+.dsync.warn{color:var(--red2);border-color:var(--red);background:var(--paper)}
 </style>
 <script src="config.js"></script>
 </head>
@@ -2693,6 +2697,27 @@ var SERVER = (function () {
   function feed(c, item) { c.feed.push(item); if (c.feed.length > 20) c.feed = c.feed.slice(-20); }
 
   function handle(db, q, now, secret) {
+    /* ----- 사건 서랍(선생님 문제 세트 보관): 비밀번호가 맞아야 함 ----- */
+    if (q.a === 'dlist' || q.a === 'dget' || q.a === 'dput' || q.a === 'ddel') {
+      if (String(q.pin || '') !== String(secret.pin)) return { err: 'pin' };
+      if (!db.dIndex) return { err: 'old' };
+      var did = String(q.id || '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 40);
+      if (q.a === 'dlist') return { now: now, list: db.dIndex() };
+      if (!did) return { err: 'id' };
+      if (q.a === 'dget') { var got = db.dGet(did); return got ? { now: now, set: got } : { err: 'none' }; }
+      return db.lock(function () {
+        var cur = null; db.dIndex().forEach(function (x) { if (x.id === did) cur = x; });
+        if (q.a === 'ddel') { db.dPut(did, { name: cur ? cur.name : '', updated: Number(q.at) || now, del: 1 }, null); return { ok: 1, now: now }; }
+        var set = q.set;
+        if (!set || !set.rooms) return { err: 'set' };
+        set.id = did;
+        var up = Number(set.updated) || now;
+        if (cur && !cur.del && cur.updated > up) return { err: 'newer', now: now, updated: cur.updated };
+        db.dPut(did, { name: String(set.caseName || '').slice(0, 60), updated: up, del: 0 }, set);
+        return { ok: 1, now: now, updated: up };
+      });
+    }
+
     var code = String(q.c || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
     if (!code) return { err: 'code' };
     var c = db.getCls(code);
@@ -2892,10 +2917,10 @@ function nowS() { return Date.now() + (S.offset || 0); }
 
 /* ---------- 통신 ---------- */
 var S = { offset: 0, lastOk: 0 };
-function post(q) {
+function post(q, ms) {
   if (!API) return Promise.reject(new Error('noapi'));
   var t0 = Date.now(), ctl = window.AbortController ? new AbortController() : null;
-  var to = setTimeout(function () { if (ctl) ctl.abort(); }, 15000);
+  var to = setTimeout(function () { if (ctl) ctl.abort(); }, ms || 15000);
   return fetch(API, { method: 'POST', body: JSON.stringify(q), signal: ctl && ctl.signal, redirect: 'follow' })
     .then(function (r) { return r.json(); })
     .then(function (res) {
@@ -2931,7 +2956,81 @@ function home() {
    선생님: 사건 서랍 · 편집기
    ===================================================================== */
 var T = { sets: [], cur: null, room: 0, focusQ: null };
-function loadSets() { T.sets = U.store('sets') || []; if (!T.sets.length) { T.sets = [sampleSet()]; saveSets(true); } }
+function loadSets() {
+  T.sets = U.store('sets') || [];
+  if (!T.sets.length && !U.store('dsynced')) { var sm = sampleSet(); sm.sample = 1; T.sets = [sm]; saveSets(true); }
+  var fix = false; T.sets.forEach(function (x) { if (!x.id) { x.id = uid(); fix = true; } if (!x.updated) { x.updated = Date.now(); fix = true; } });
+  if (fix) saveSets(true);
+}
+
+/* ---------- 사건 서랍 ↔ 서버(구글 시트 drawer 탭) ----------
+   비밀번호가 있으면 서랍을 서버와 맞춘다. 고친 시각(updated)이 늦은 쪽이 이긴다.
+   지운 사건은 서버에 '지움' 표시를 남겨 다른 컴퓨터에서도 지운다. */
+var D = { busy: false, again: false, st: '', at: 0 };
+function markGone(id) { var G = U.store('gone') || {}; G[id] = Date.now(); U.store('gone', G); }
+function dsync() {
+  var pin = U.store('pin');
+  if (!API) { D.st = 'noapi'; drawSync(); return; }
+  if (!pin) { D.st = 'nopin'; drawSync(); return; }
+  if (D.busy) { D.again = true; return; }
+  D.busy = true; D.st = 'busy'; drawSync();
+  var changed = false, retry = false;
+  function seq(jobs) { return jobs.reduce(function (p, f) { return p.then(f); }, Promise.resolve()); }
+  post({ a: 'dlist', pin: pin }).then(function (r) {
+    if (r.err) throw new Error(r.err === 'code' ? 'old' : r.err);
+    var srv = {}, G = U.store('gone') || {}, jobs = [], live = 0;
+    r.list.forEach(function (x) { srv[x.id] = x; if (!x.del) live++; });
+    var local = {}; T.sets.forEach(function (x) { local[x.id] = x; });
+    Object.keys(G).forEach(function (id) {
+      if (local[id]) { delete G[id]; return; }
+      if (srv[id] && srv[id].del && srv[id].updated >= G[id]) { delete G[id]; return; }
+      jobs.push(function () { return post({ a: 'ddel', pin: pin, id: id, at: G[id] }).then(function (x) { if (x.ok) { var g = U.store('gone') || {}; delete g[id]; U.store('gone', g); } }); });
+    });
+    U.store('gone', G);
+    // 손대지 않은 보기 사건은 서버에 사건이 있으면 치운다(컴퓨터마다 보기가 쌓이지 않게)
+    T.sets = T.sets.filter(function (x) { if (x.sample && live && T.cur !== x) { changed = true; return false; } return true; });
+    T.sets.forEach(function (x) {
+      if (x.sample) return;
+      var sv = srv[x.id];
+      if (sv && sv.del && sv.updated >= x.updated) { x._drop = 1; changed = true; return; }
+      if (!sv || sv.del || x.updated > sv.updated) jobs.push(function () {
+        return post({ a: 'dput', pin: pin, id: x.id, set: x }, 60000).then(function (y) { if (y.err === 'newer') retry = true; });
+      });
+    });
+    T.sets = T.sets.filter(function (x) { return !x._drop; });
+    r.list.forEach(function (sv) {
+      if (sv.del || G[sv.id]) return;
+      var mine = null; T.sets.forEach(function (x) { if (x.id === sv.id) mine = x; });
+      if (mine && mine.updated >= sv.updated) return;
+      jobs.push(function () {
+        return post({ a: 'dget', pin: pin, id: sv.id }, 60000).then(function (y) {
+          if (!y.set) return;
+          var k = -1; T.sets.forEach(function (x, j) { if (x.id === sv.id) k = j; });
+          if (k >= 0) { if (T.sets[k].updated < y.set.updated) T.sets[k] = y.set; } else T.sets.push(y.set);
+          changed = true;
+        });
+      });
+    });
+    return seq(jobs);
+  }).then(function () {
+    D.busy = false; D.st = 'ok'; D.at = Date.now(); U.store('dsynced', 1);
+    if (changed) saveSets(true);
+    if (changed && T.screen === 'drawer') teacherHome(true); else drawSync();
+    if (D.again || retry) { D.again = false; dsync(); }
+  }, function (e) {
+    D.busy = false; D.st = e && /^(pin|old)$/.test(e.message) ? e.message : 'fail'; drawSync();
+    if (changed) saveSets(true);
+  });
+}
+function hm(t) { var d = new Date(t); return d.getHours() + ':' + String(d.getMinutes()).padStart(2, '0'); }
+function drawSync() {
+  var el = $('#dsync'); if (!el) return;
+  var m = { noapi: ['', '이 컴퓨터에만 저장돼요 (서버 주소 없음)'], nopin: ['warn', '☁️ ⚙에 비밀번호를 넣으면 어느 컴퓨터에서나 같은 서랍을 봐요'],
+    busy: ['', '☁️ 서버 서랍과 맞추는 중…'], ok: ['ok', '☁️ 서버 서랍에 저장됨 · ' + hm(D.at)],
+    pin: ['warn', '☁️ 비밀번호가 앱스 스크립트와 달라요 → ⚙'], old: ['warn', '☁️ 앱스 스크립트를 새 코드로 바꿔야 서랍이 서버에 저장돼요'],
+    fail: ['warn', '☁️ 서버에 닿지 않아요 · 이 컴퓨터에는 저장됨'] }[D.st] || ['', ''];
+  el.className = 'dsync ' + m[0]; el.textContent = m[1];
+}
 function saveSets(quiet) {
   try { localStorage.setItem('cf1:sets', JSON.stringify(T.sets)); if (!quiet) toast('저장했어요'); return true; }
   catch (e) { alert('브라우저 저장 공간이 모자라요(사진이 많으면 생깁니다).\n[파일로 저장]으로 꼭 따로 보관해 주세요.'); return false; }
@@ -2948,38 +3047,45 @@ function sampleSet() {
     ] };
 }
 
-function teacherHome() {
-  document.body.className = 'cork';
+function teacherHome(noSync) {
+  document.body.className = 'cork'; T.screen = 'drawer';
   loadSets();
+  T.sets.sort(function (a, b) { return (b.updated || 0) - (a.updated || 0); });
   var recent = (U.store('classes') || []).slice(0, 4);
   app('<div class="drawer">' +
     '<header class="dhead"><h1>사건 <b>파일</b> <small>선생님 · 사건 서랍</small></h1><div class="sp"></div>' +
     '<button class="btn" id="setting">⚙ 서버·비밀번호</button><button class="btn" id="imp">파일 불러오기</button><button class="btn red" id="new">+ 새 사건</button></header>' +
+    '<div id="dsync" class="dsync"></div>' +
     (recent.length ? '<div class="recent paper"><b>이어 하기</b>' + recent.map(function (r) { return '<button class="chip" data-run="' + r.code + '">' + esc(r.name) + ' · <span class="mono">' + r.code + '</span> · ' + new Date(r.at).toLocaleDateString() + '</button>'; }).join('') + '</div>' : '') +
     '<div class="folders">' + T.sets.map(function (s, i) {
       var nq = s.rooms.reduce(function (a, r) { return a + r.qs.length; }, 0);
       return '<div class="folder" style="--r:' + ((i % 3) - 1) * 1.2 + 'deg"><div class="ftab">사건 No.' + String(i + 1).padStart(2, '0') + '</div><div class="fbody">' +
         '<h3>' + esc(s.caseName || '이름 없는 사건') + '</h3><p>단서 ' + s.rooms.length + '개 · 문제 ' + nq + '개 · ' + s.dur + '분</p>' +
         '<div class="ficons">' + s.rooms.map(function (r) { return '<span>' + r.icon + '</span>'; }).join('') + '</div>' +
-        '<div class="row"><button class="btn sm" data-ed="' + i + '">고치기</button><button class="btn sm" data-ex="' + i + '">파일로 저장</button><button class="btn sm" data-cp="' + i + '">복사</button><button class="btn sm ghost" data-del="' + i + '">지우기</button></div>' +
-        '<button class="btn red wide" data-open="' + i + '">이 사건으로 수업 열기 ▶</button></div></div>';
+        '<div class="row"><button class="btn sm" data-ed="' + esc(s.id) + '">고치기</button><button class="btn sm" data-ex="' + esc(s.id) + '">파일로 저장</button><button class="btn sm" data-cp="' + esc(s.id) + '">복사</button><button class="btn sm ghost" data-del="' + esc(s.id) + '">지우기</button></div>' +
+        '<button class="btn red wide" data-open="' + esc(s.id) + '">이 사건으로 수업 열기 ▶</button></div></div>';
     }).join('') + '</div>' +
-    '<p class="foot">문제·정답은 이 브라우저에 저장돼요. 다른 컴퓨터에서 쓰려면 [파일로 저장] → [파일 불러오기]. 수학이 아니어도 어떤 과목이든 넣을 수 있어요.</p>' +
+    '<p class="foot">서랍은 이 브라우저와 서버(구글 시트 drawer 탭)에 함께 저장돼요. 다른 컴퓨터에서도 사이트에 들어가 ⚙에 비밀번호만 넣으면 같은 서랍이 보여요. [파일로 저장]으로 따로 보관할 수도 있어요.</p>' +
     '<input type="file" id="impf" accept=".json,application/json" hidden></div>');
-  $('#new').onclick = function () { var s = sampleSet(); s.id = uid(); s.caseName = '새 사건'; s.story = ''; s.rooms = [0, 1, 2].map(function (i) { return { name: ['교무실 열쇠', '찢어진 메모', 'CCTV'][i], icon: ICONS[i], qs: [blankQ()] }; }); T.sets.unshift(s); saveSets(true); editor(0); };
+  $('#new').onclick = function () { var s = sampleSet(); s.id = uid(); s.caseName = '새 사건'; s.story = ''; s.updated = Date.now(); s.rooms = [0, 1, 2].map(function (i) { return { name: ['교무실 열쇠', '찢어진 메모', 'CCTV'][i], icon: ICONS[i], qs: [blankQ()] }; }); T.sets.unshift(s); saveSets(true); editor(0); };
   $('#imp').onclick = function () { $('#impf').click(); };
   $('#impf').onchange = function () {
     var f = this.files[0]; if (!f) return; var rd = new FileReader();
-    rd.onload = function () { try { var s = JSON.parse(rd.result); if (!s.rooms) throw 0; s.id = uid(); T.sets.unshift(s); saveSets(); teacherHome(); } catch (e) { alert('사건 파일(.json)이 아니에요'); } };
+    rd.onload = function () { try { var s = JSON.parse(rd.result); if (!s.rooms) throw 0; s.id = uid(); s.updated = Date.now(); delete s.sample; T.sets.unshift(s); saveSets(); teacherHome(); } catch (e) { alert('사건 파일(.json)이 아니에요'); } };
     rd.readAsText(f);
   };
-  $('#setting').onclick = function () { settings(); };
-  $$('[data-ed]').forEach(function (b) { b.onclick = function () { editor(+b.dataset.ed); }; });
-  $$('[data-ex]').forEach(function (b) { b.onclick = function () { exportSet(T.sets[+b.dataset.ex]); }; });
-  $$('[data-cp]').forEach(function (b) { b.onclick = function () { var s = JSON.parse(JSON.stringify(T.sets[+b.dataset.cp])); s.id = uid(); s.caseName += ' (복사)'; T.sets.unshift(s); saveSets(); teacherHome(); }; });
-  $$('[data-del]').forEach(function (b) { b.onclick = function () { if (confirm('「' + T.sets[+b.dataset.del].caseName + '」 사건을 지울까요? 되돌릴 수 없어요.')) { T.sets.splice(+b.dataset.del, 1); saveSets(); teacherHome(); } }; });
-  $$('[data-open]').forEach(function (b) { b.onclick = function () { openClass(T.sets[+b.dataset.open]); }; });
+  $('#setting').onclick = function () { settings(function () { teacherHome(); }); };
+  function at(id) { for (var j = 0; j < T.sets.length; j++) if (T.sets[j].id === id) return j; return -1; }
+  function by(k, fn) { $$('[data-' + k + ']').forEach(function (b) { b.onclick = function () { var j = at(b.dataset[k]); if (j < 0) return teacherHome(true); fn(j); }; }); }
+  by('ed', function (j) { editor(j); });
+  by('ex', function (j) { exportSet(T.sets[j]); });
+  by('cp', function (j) { var s = JSON.parse(JSON.stringify(T.sets[j])); s.id = uid(); s.caseName += ' (복사)'; s.updated = Date.now(); delete s.sample; T.sets.unshift(s); saveSets(); teacherHome(); });
+  by('del', function (j) { if (confirm('「' + T.sets[j].caseName + '」 사건을 지울까요? 다른 컴퓨터의 서랍에서도 지워져요.')) { var gone = T.sets.splice(j, 1)[0]; if (!gone.sample) markGone(gone.id); saveSets(); teacherHome(); } });
+  by('open', function (j) { openClass(T.sets[j]); });
   $$('[data-run]').forEach(function (b) { b.onclick = function () { location.hash = 'run=' + b.dataset.run; route(); }; });
+  $('#dsync').onclick = function () { if (D.st === 'nopin' || D.st === 'pin') settings(function () { teacherHome(); }); else if (D.st !== 'busy') dsync(); };
+  drawSync();
+  if (!noSync) dsync();
 }
 function exportSet(s) {
   var blob = new Blob([JSON.stringify(s, null, 1)], { type: 'application/json' }), a = document.createElement('a');
@@ -3006,6 +3112,7 @@ function settings(after) {
 
 /* ---------- 편집기 ---------- */
 function editor(i) {
+  T.screen = 'editor';
   T.cur = T.sets[i]; T.room = 0; T.idx = i;
   document.body.className = 'cork';
   drawEditor();
@@ -3052,14 +3159,14 @@ function collect() {
     var q = r.qs[+el.dataset.j];
     q.q = $('.qq', el).value; q.a = $('.qa', el).value.trim(); q.hint = $('.qh', el).value.trim(); q.choices = $('.qc', el).value.replace(/\s+$/, '');
   });
-  s.updated = Date.now();
+  s.updated = Date.now(); delete s.sample;
 }
 function bindEditor() {
   var s = T.cur, r = s.rooms[T.room];
   $('#back').onclick = function () { collect(); saveSets(true); teacherHome(); };
-  $('#eSave').onclick = function () { collect(); saveSets(); };
+  $('#eSave').onclick = function () { collect(); saveSets(); dsync(); };
   $('#eExp').onclick = function () { collect(); saveSets(true); exportSet(s); };
-  $('#eOpen').onclick = function () { collect(); saveSets(true); openClass(s); };
+  $('#eOpen').onclick = function () { collect(); saveSets(true); dsync(); openClass(s); };
   $$('#eDur button').forEach(function (b) { b.onclick = function () { collect(); s.dur = +b.dataset.v; drawEditor(); }; });
   $$('#eWait button').forEach(function (b) { b.onclick = function () { collect(); s.wrongWait = +b.dataset.v; drawEditor(); }; });
   $$('#eCards button').forEach(function (b) { b.onclick = function () { collect(); s.cards[b.dataset.v] = s.cards[b.dataset.v] ? 0 : 1; drawEditor(); }; });

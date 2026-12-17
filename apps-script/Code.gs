@@ -47,6 +47,27 @@ var SERVER = (function () {
   function feed(c, item) { c.feed.push(item); if (c.feed.length > 20) c.feed = c.feed.slice(-20); }
 
   function handle(db, q, now, secret) {
+    /* ----- 사건 서랍(선생님 문제 세트 보관): 비밀번호가 맞아야 함 ----- */
+    if (q.a === 'dlist' || q.a === 'dget' || q.a === 'dput' || q.a === 'ddel') {
+      if (String(q.pin || '') !== String(secret.pin)) return { err: 'pin' };
+      if (!db.dIndex) return { err: 'old' };
+      var did = String(q.id || '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 40);
+      if (q.a === 'dlist') return { now: now, list: db.dIndex() };
+      if (!did) return { err: 'id' };
+      if (q.a === 'dget') { var got = db.dGet(did); return got ? { now: now, set: got } : { err: 'none' }; }
+      return db.lock(function () {
+        var cur = null; db.dIndex().forEach(function (x) { if (x.id === did) cur = x; });
+        if (q.a === 'ddel') { db.dPut(did, { name: cur ? cur.name : '', updated: Number(q.at) || now, del: 1 }, null); return { ok: 1, now: now }; }
+        var set = q.set;
+        if (!set || !set.rooms) return { err: 'set' };
+        set.id = did;
+        var up = Number(set.updated) || now;
+        if (cur && !cur.del && cur.updated > up) return { err: 'newer', now: now, updated: cur.updated };
+        db.dPut(did, { name: String(set.caseName || '').slice(0, 60), updated: up, del: 0 }, set);
+        return { ok: 1, now: now, updated: up };
+      });
+    }
+
     var code = String(q.c || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
     if (!code) return { err: 'code' };
     var c = db.getCls(code);
@@ -216,7 +237,7 @@ var SERVER = (function () {
    ▼▼ 선생님 비밀번호: 수업을 열고 진행할 때 씁니다. 꼭 바꾸세요. ▼▼ */
 var TEACHER_PIN = '0000';
 /* 배포: 배포 > 새 배포 > 유형 '웹 앱' / 실행: 나 / 액세스: 모든 사용자 → 나온 /exec 주소를 앱 설정에 넣기.
-   시트 탭 log(기록)와 sets(문제 세트)는 자동으로 만들어집니다. */
+   시트 탭 log(기록)·sets(수업에 쓴 문제 세트)·drawer(사건 서랍)는 자동으로 만들어집니다. */
 var LOG_HEAD = ['시각', '수업코드', '모둠', '모둠이름', '일', '내용'];
 
 function cache_() { return CacheService.getScriptCache(); }
@@ -237,6 +258,9 @@ function sha_(s) {
   return b.map(function (x) { var h = (x & 255).toString(16); return h.length < 2 ? '0' + h : h; }).join('');
 }
 var CHUNK = 45000;
+// 시트 칸에 넣은 조각은 앞에 ~ 를 붙여 수식·숫자로 바뀌지 않게 한다
+function unTilde_(v) { v = String(v); return v.charAt(0) === '~' ? v.slice(1) : v; }
+var DRAWER_HEAD = ['사건 id', '고친 시각(ms)', '사건 이름', '지움', '조각 수', '내용…'];
 
 var DB = {
   getCls: function (code) { return get_('c:' + code); },
@@ -254,7 +278,7 @@ var DB = {
     var s = JSON.stringify(set), parts = [];
     for (var i = 0; i < s.length; i += CHUNK) parts.push(s.slice(i, i + CHUNK));
     var sh = sheet_('sets', ['수업코드', '시각', '사건 이름', '조각 수', '내용…']);
-    sh.appendRow([code, new Date(), set.caseName || set.title || '', parts.length].concat(parts));
+    sh.appendRow([code, new Date(), set.caseName || set.title || '', parts.length].concat(parts.map(function (p) { return '~' + p; })));
     var c = {}; parts.forEach(function (p, j) { c['s:' + code + ':' + j] = p; }); c['s:' + code] = String(parts.length);
     try { cache_().putAll(c, 21600); } catch (e) { }
   },
@@ -269,13 +293,45 @@ var DB = {
     var sh = sheet_('sets', ['수업코드', '시각', '사건 이름', '조각 수', '내용…']), vals = sh.getDataRange().getValues();
     for (var r = vals.length - 1; r >= 1; r--) {
       if (String(vals[r][0]) === code) {
-        var cnt = Number(vals[r][3]); parts = vals[r].slice(4, 4 + cnt).map(String);
+        var cnt = Number(vals[r][3]); parts = vals[r].slice(4, 4 + cnt).map(unTilde_);
         var c = {}; parts.forEach(function (p, j) { c['s:' + code + ':' + j] = p; }); c['s:' + code] = String(cnt);
         try { cache_().putAll(c, 21600); } catch (e) { }
         return JSON.parse(parts.join(''));
       }
     }
     return null;
+  },
+  // 사건 서랍: 시트 drawer 탭에 사건마다 한 줄(같은 id는 그 줄을 고쳐 씀)
+  dIndex: function () {
+    var sh = sheet_('drawer', DRAWER_HEAD), n = sh.getLastRow();
+    if (n < 2) return [];
+    return sh.getRange(2, 1, n - 1, 4).getValues().filter(function (r) { return r[0]; })
+      .map(function (r) { return { id: String(r[0]), updated: Number(r[1]) || 0, name: String(r[2]), del: r[3] ? 1 : 0 }; });
+  },
+  dGet: function (id) {
+    var sh = sheet_('drawer', DRAWER_HEAD), n = sh.getLastRow();
+    if (n < 2) return null;
+    var ids = sh.getRange(2, 1, n - 1, 1).getValues();
+    for (var i = 0; i < ids.length; i++) if (String(ids[i][0]) === id) {
+      var row = i + 2, head = sh.getRange(row, 1, 1, 5).getValues()[0], cnt = Number(head[4]);
+      if (head[3] || !cnt) return null;
+      var parts = sh.getRange(row, 6, 1, cnt).getValues()[0].map(unTilde_);
+      return JSON.parse(parts.join(''));
+    }
+    return null;
+  },
+  dPut: function (id, meta, set) {
+    var sh = sheet_('drawer', DRAWER_HEAD), parts = [];
+    if (set) { var s = JSON.stringify(set); for (var i = 0; i < s.length; i += CHUNK) parts.push('~' + s.slice(i, i + CHUNK)); }
+    var vals = [id, meta.updated, meta.name, meta.del ? 1 : '', parts.length].concat(parts);
+    var n = sh.getLastRow(), row = 0;
+    if (n >= 2) { var ids = sh.getRange(2, 1, n - 1, 1).getValues(); for (var j = 0; j < ids.length; j++) if (String(ids[j][0]) === id) { row = j + 2; break; } }
+    if (!row) row = n + 1;
+    else { var w = sh.getLastColumn(); if (w > 0) sh.getRange(row, 1, 1, w).clearContent(); }
+    if (sh.getMaxColumns() < vals.length) sh.insertColumnsAfter(sh.getMaxColumns(), vals.length - sh.getMaxColumns());
+    if (sh.getMaxRows() < row) sh.insertRowsAfter(sh.getMaxRows(), row - sh.getMaxRows());
+    var rg = sh.getRange(row, 1, 1, vals.length);
+    rg.setNumberFormat('@'); rg.setValues([vals]);
   },
   log: function (rows) {
     var sh = sheet_('log', LOG_HEAD);
