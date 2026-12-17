@@ -253,6 +253,7 @@ body.run{overflow:hidden}
 @keyframes fadeout{80%{opacity:1}100%{opacity:0}}
 .qtext sup,.hintbox sup,.choice sup{font-size:.72em;line-height:0;vertical-align:.55em;font-weight:600}
 .qtext sub,.hintbox sub,.choice sub{font-size:.72em;line-height:0;vertical-align:-.25em}
+.ctop .chome{padding:6px 12px;font-size:15px}
 </style>
 <script src="config.js"></script>
 </head>
@@ -3169,11 +3170,16 @@ var R = { code: '', set: null, cls: null, teams: [], rank: [], tab: 'qr', timer:
 function runClass(code) {
   document.body.className = 'cork run';
   R.code = code; R.set = U.store('tset:' + code); R.tab = 'qr'; R.cls = null;
-  app('<div class="console"><header class="ctop"><div class="clogo">사건 <b>파일</b><small id="cName"></small></div>' +
+  app('<div class="console"><header class="ctop"><button class="btn sm ghost chome" id="cHome" title="사건 서랍으로">← 서랍</button><div class="clogo">사건 <b>파일</b><small id="cName"></small></div>' +
     '<div class="ctabs">' + [['qr', '입장 QR'], ['board', '증거판'], ['teams', '모둠'], ['res', '결과']].map(function (t) { return '<button data-tab="' + t[0] + '">' + t[1] + '</button>'; }).join('') + '</div>' +
     '<div class="sp"></div><span class="chip mono">코드 ' + code + '</span><div id="cBtns"></div><div class="ctimer mono" id="cTimer">--:--</div></header>' +
     '<main id="cMain"></main></div>');
   $$('[data-tab]').forEach(function (b) { b.onclick = function () { R.tab = b.dataset.tab; drawConsole(); }; });
+  $('#cHome').onclick = function () {
+    var st = R.cls && R.cls.state;
+    if ((st === 'run' || st === 'pause') && !confirm('사건 서랍으로 갈까요?\n수업은 그대로 진행되고, 서랍의 \'이어 하기\'로 돌아올 수 있어요.')) return;
+    location.href = baseUrl() + '?teacher=1';
+  };
   if (!R.set) post({ a: 'set', c: code }).then(function (r) { if (r.set) { R.set = r.set; try { U.store('tset:' + code, r.set); } catch (e) { } drawConsole(); } });
   clearInterval(R.timer); tpoll(); R.timer = setInterval(tpoll, 2000);
   setInterval(tickTimer, 250);
