@@ -258,6 +258,10 @@ body.run{overflow:hidden}
 .dsync:empty{display:none}
 .dsync.ok{color:#1d6b3a;border-color:#2e9b57}
 .dsync.warn{color:var(--red2);border-color:var(--red);background:var(--paper)}
+.rchip{display:inline-flex;align-items:center}
+.rchip .chip{border-top-right-radius:0;border-bottom-right-radius:0}
+.rdel{border:2px solid var(--ink);border-left:0;background:var(--paper);color:var(--ink2);border-radius:0 999px 999px 0;padding:4px 10px;cursor:pointer;font:inherit;align-self:stretch}
+.rdel:hover{background:var(--red);color:#fff}
 </style>
 <script src="config.js"></script>
 </head>
@@ -3056,7 +3060,7 @@ function teacherHome(noSync) {
     '<header class="dhead"><h1>사건 <b>파일</b> <small>선생님 · 사건 서랍</small></h1><div class="sp"></div>' +
     '<button class="btn" id="setting">⚙ 서버·비밀번호</button><button class="btn" id="imp">파일 불러오기</button><button class="btn red" id="new">+ 새 사건</button></header>' +
     '<div id="dsync" class="dsync"></div>' +
-    (recent.length ? '<div class="recent paper"><b>이어 하기</b>' + recent.map(function (r) { return '<button class="chip" data-run="' + r.code + '">' + esc(r.name) + ' · <span class="mono">' + r.code + '</span> · ' + new Date(r.at).toLocaleDateString() + '</button>'; }).join('') + '</div>' : '') +
+    (recent.length ? '<div class="recent paper"><b>이어 하기</b>' + recent.map(function (r) { return '<span class="rchip"><button class="chip" data-run="' + r.code + '">' + esc(r.name) + ' · <span class="mono">' + r.code + '</span> · ' + new Date(r.at).toLocaleDateString() + '</button><button class="rdel" data-rdel="' + r.code + '" title="목록에서 지우기">✕</button></span>'; }).join('') + '</div>' : '') +
     '<div class="folders">' + T.sets.map(function (s, i) {
       var nq = s.rooms.reduce(function (a, r) { return a + r.qs.length; }, 0);
       return '<div class="folder" style="--r:' + ((i % 3) - 1) * 1.2 + 'deg"><div class="ftab">사건 No.' + String(i + 1).padStart(2, '0') + '</div><div class="fbody">' +
@@ -3083,6 +3087,14 @@ function teacherHome(noSync) {
   by('del', function (j) { if (confirm('「' + T.sets[j].caseName + '」 사건을 지울까요? 다른 컴퓨터의 서랍에서도 지워져요.')) { var gone = T.sets.splice(j, 1)[0]; if (!gone.sample) markGone(gone.id); saveSets(); teacherHome(); } });
   by('open', function (j) { openClass(T.sets[j]); });
   $$('[data-run]').forEach(function (b) { b.onclick = function () { location.hash = 'run=' + b.dataset.run; route(); }; });
+  $$('[data-rdel]').forEach(function (b) { b.onclick = function () {
+    var code = b.dataset.rdel;
+    if (!confirm('수업 ' + code + '을 이어 하기 목록에서 지울까요?\n아직 진행 중인 수업이면 끝나고, 학생들도 더 들어올 수 없어요.\n(구글 시트 log 탭의 기록은 남아요)')) return;
+    U.store('classes', (U.store('classes') || []).filter(function (x) { return x.code !== code; }));
+    try { localStorage.removeItem('cf1:tset:' + code); } catch (e) { }
+    if (U.store('pin')) post({ a: 'tcmd', c: code, pin: U.store('pin'), cmd: { k: 'end' } }).then(function () { }, function () { });
+    teacherHome(true);
+  }; });
   $('#dsync').onclick = function () { if (D.st === 'nopin' || D.st === 'pin') settings(function () { teacherHome(); }); else if (D.st !== 'busy') dsync(); };
   drawSync();
   if (!noSync) dsync();
